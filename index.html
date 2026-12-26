@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Гардероб</title>
+<meta name="description" content="Мой шкаф и образы">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Гардероб">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#F3F6F9">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="preload" href="fonts/tenor-cyr.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+<main>
+  <section id="vCloset" class="view"></section>
+  <section id="vTry" class="view try" hidden>
+    <header class="top">
+      <input id="lookName" class="title-in" placeholder="Название" aria-label="Название образа" autocomplete="off" enterkeyhint="done" maxlength="60">
+      <button class="btn ghost" id="bNew">Новый</button>
+      <button class="btn" id="bSave">Сохранить</button>
+    </header>
+    <div class="try-body">
+      <div class="easel">
+      <div class="stage-box">
+        <div id="stage" class="stage">
+          <p id="stageHint" class="stage-hint"></p>
+          <div id="frame" class="frame" hidden><i class="hnd" aria-hidden="true"></i></div>
+        </div>
+      </div>
+      <div class="tools">
+        <button id="bUndo" class="round" aria-label="Отменить"></button>
+        <div id="selBar" class="selbar" role="toolbar" aria-label="Выбранная вещь" hidden></div>
+        <button id="bMix" class="btn soft" aria-label="Перемешать"></button>
+      </div>
+      </div>
+      <div class="tray">
+        <div id="trayCats" class="chips" role="tablist" aria-label="Категории"></div>
+        <div id="trayItems" class="tray-items"></div>
+      </div>
+    </div>
+  </section>
+  <section id="vLooks" class="view" hidden></section>
+</main>
+<nav class="tabs" id="tabs"></nav>
+
+<dialog id="dSort" class="sheet tall" aria-label="Разобрать новые вещи"></dialog>
+<dialog id="dItem" class="sheet" aria-label="Вещь"></dialog>
+<dialog id="dLook" class="sheet" aria-label="Образ"></dialog>
+<dialog id="dMenu" class="sheet" aria-label="Меню"></dialog>
+<dialog id="dCut" class="full" aria-label="Подправить вырез">
+  <header class="cut-top">
+    <button class="btn ghost" id="cutCancel">Отмена</button>
+    <button class="btn" id="cutDone">Готово</button>
+  </header>
+  <canvas id="cutCanvas"></canvas>
+  <footer class="cut-bot">
+    <div class="seg" id="cutMode" role="group" aria-label="Кисть">
+      <button data-m="erase" aria-pressed="true">Стереть</button>
+      <button data-m="restore" aria-pressed="false">Вернуть</button>
+    </div>
+    <button class="round flat" id="cutUndo" aria-label="Отменить мазок"></button>
+    <label class="size"><span>Кисть</span><input id="cutSize" type="range" min="8" max="90" value="34"></label>
+    <div class="row">
+      <button class="link" id="cutAuto">Вырезать заново</button>
+      <button class="link" id="cutAll">Вернуть всё фото</button>
+    </div>
+    <p class="hint">Двумя пальцами можно приблизить и подвинуть.</p>
+  </footer>
+</dialog>
+
+<input id="pick" type="file" accept="image/*" multiple hidden>
+<input id="pickBackup" type="file" hidden>
+<div id="toast" class="toast" role="status" popover="manual"></div>
+<script type="module" src="app.js?v=1"></script>
+</body>
+</html>
