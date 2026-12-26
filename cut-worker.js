@@ -1,22 +1,32 @@
 // Вырезает вещь из фона прямо на устройстве: фото никуда не отправляется.
-// Вход:  { id, w, h, rgba: ArrayBuffer }  →  выход: { id, mask: ArrayBuffer (w*h, 0..255), ms } или { id, error }
+// { id, w, h, rgba }                  →  { id, mask }  убрать фон (mask: ArrayBuffer w*h, 0..255)
+// { id, op: "look", key, w, h, rgba } →  { id }        рассмотреть фото перед касаниями
+// { id, op: "tap", key, x, y, level, from, off } →  { id, mask, level }  вещь под точкой. level: 0 меньше, 1 обычно, 2 больше,
+//     без него выбирается сам. from: уже выбранное, к нему добавляем или (off) из него убираем. Пустая маска: убрали всё
+// { id, op: "forget" }                →  { id }        касания закончились, память можно освободить
+// при сбое { id, error }
 import * as ort from "./vendor/ort.wasm.min.mjs";
 
 const SIDE = 320; // размер входа модели
 ort.env.wasm.numThreads = 1; // GitHub Pages не даёт заголовков для многопоточности
 ort.env.wasm.wasmPaths = new URL("./vendor/", import.meta.url).href;
 
-let session = null;
-function getSession() {
-  if (!session) {
-    session = ort.InferenceSession.create(new URL("./vendor/u2netp.onnx", import.meta.url).href, {
+const models = {};
+function model(name) {
+  if (!models[name]) {
+    models[name] = ort.InferenceSession.create(new URL(`./vendor/${name}.onnx`, import.meta.url).href, {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     });
-    session.catch(() => { session = null; }); // не скачалось: следующая попытка начнёт заново
+    models[name].catch(() => { delete models[name]; }); // не скачалось: следующая попытка начнёт заново
   }
-  return session;
+  return models[name];
 }
+// Две модели сразу телефону тяжелы: лишнюю выгружаем, вернуть её из кэша недолго
+async function unload(...names) {
+  for (const n of names) { const p = models[n]; delete models[n]; try { await (await p)?.release(); } catch (e) { /* не загрузилась */ } }
+}
+const EYES = ["mobilesam-encoder", "mobilesam-decoder"];
 
 // Уменьшение усреднением по площади: без «лесенки», в отличие от простого bilinear
 function toInput(px, w, h) {
@@ -44,13 +54,14 @@ function toInput(px, w, h) {
   return out;
 }
 
-function upscale(src, w, h) {
-  const out = new Float32Array(w * h);
+// Растягивает маску на всё фото. В src строки длиной row, из них фото занимает sw × sh (может быть дробным)
+function upscale(src, w, h, sw = SIDE, sh = SIDE, row = SIDE) {
+  const out = new Float32Array(w * h), mx = Math.ceil(sw) - 1, my = Math.ceil(sh) - 1;
   for (let y = 0; y < h; y++) {
-    const fy = Math.min(SIDE - 1, Math.max(0, ((y + 0.5) * SIDE) / h - 0.5)), y0 = fy | 0, y1 = Math.min(SIDE - 1, y0 + 1), ty = fy - y0;
+    const fy = Math.min(my, Math.max(0, ((y + 0.5) * sh) / h - 0.5)), y0 = fy | 0, y1 = Math.min(my, y0 + 1), ty = fy - y0;
     for (let x = 0; x < w; x++) {
-      const fx = Math.min(SIDE - 1, Math.max(0, ((x + 0.5) * SIDE) / w - 0.5)), x0 = fx | 0, x1 = Math.min(SIDE - 1, x0 + 1), tx = fx - x0;
-      const a = src[y0 * SIDE + x0], b = src[y0 * SIDE + x1], c = src[y1 * SIDE + x0], d = src[y1 * SIDE + x1];
+      const fx = Math.min(mx, Math.max(0, ((x + 0.5) * sw) / w - 0.5)), x0 = fx | 0, x1 = Math.min(mx, x0 + 1), tx = fx - x0;
+      const a = src[y0 * row + x0], b = src[y0 * row + x1], c = src[y1 * row + x0], d = src[y1 * row + x1];
       out[y * w + x] = (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
     }
   }
@@ -120,35 +131,40 @@ function refine(mask, px, w, h) {
   return mask;
 }
 
-// Убирает мелкие пятна в стороне от вещи; пара обуви (два крупных куска) остаётся
-function dropSpecks(m, w, h) {
-  const label = new Int32Array(w * h), stack = new Int32Array(w * h), area = [0];
+// Связные области точек, для которых inside(i) истинно: номер области каждой точки и размеры
+function regions(w, h, inside) {
+  const label = new Int32Array(w * h), stack = new Int32Array(w * h), area = [0], edge = [false];
   for (let i = 0; i < w * h; i++) {
-    if (label[i] || m[i] < 40) continue;
-    const id = area.length; let top = 0, n = 0;
-    stack[top++] = i; label[i] = id;
+    if (label[i] || !inside(i)) continue;
+    const id = area.length; let top = 0, n = 0, rim = false;
+    const go = (p) => { if (!label[p] && inside(p)) { label[p] = id; stack[top++] = p; } };
+    go(i);
     while (top) {
       const p = stack[--top], x = p % w; n++;
-      if (x > 0 && !label[p - 1] && m[p - 1] >= 40) { label[p - 1] = id; stack[top++] = p - 1; }
-      if (x < w - 1 && !label[p + 1] && m[p + 1] >= 40) { label[p + 1] = id; stack[top++] = p + 1; }
-      if (p >= w && !label[p - w] && m[p - w] >= 40) { label[p - w] = id; stack[top++] = p - w; }
-      if (p < w * (h - 1) && !label[p + w] && m[p + w] >= 40) { label[p + w] = id; stack[top++] = p + w; }
+      if (x > 0) go(p - 1); else rim = true;
+      if (x < w - 1) go(p + 1); else rim = true;
+      if (p >= w) go(p - w); else rim = true;
+      if (p < w * (h - 1)) go(p + w); else rim = true;
     }
-    area.push(n);
+    area.push(n); edge.push(rim);
   }
+  return { label, area, edge };
+}
+// Убирает мелкие пятна в стороне от вещи; пара обуви (два крупных куска) остаётся
+function dropSpecks(m, w, h) {
+  const { label, area } = regions(w, h, (i) => m[i] >= 40);
   let big = 0; for (const n of area) if (n > big) big = n;
   for (let i = 0; i < w * h; i++) if (!label[i] || area[label[i]] < big * 0.06) m[i] = 0;
+  return big;
 }
-
-async function cut({ w, h, rgba }) {
-  const px = new Uint8ClampedArray(rgba), s = await getSession();
-  const res = await s.run({ [s.inputNames[0]]: new ort.Tensor("float32", toInput(px, w, h), [1, 3, SIDE, SIDE]) });
-  const raw = res[s.outputNames[0]].data;
-  let lo = Infinity, hi = -Infinity;
-  for (let i = 0; i < SIDE * SIDE; i++) { if (raw[i] < lo) lo = raw[i]; if (raw[i] > hi) hi = raw[i]; }
-  const small = new Float32Array(SIDE * SIDE);
-  for (let i = 0; i < small.length; i++) small[i] = (raw[i] - lo) / (hi - lo || 1);
-  const big = upscale(settle(small), w, h), deep = box(big, w, h, Math.max(3, Math.round(Math.max(w, h) / 130)));
+// Закрывает мелкие дырки внутри вещи: блики, буквы на принте
+function fillHoles(m, w, h, max) {
+  const { label, area, edge } = regions(w, h, (i) => m[i] < 200);
+  for (let i = 0; i < w * h; i++) if (label[i] && !edge[label[i]] && area[label[i]] < max) m[i] = 255;
+}
+// Из грубой маски 0..1 делает точную: край ложится на настоящий край вещи
+function sharpen(big, px, w, h) {
+  const deep = box(big, w, h, Math.max(3, Math.round(Math.max(w, h) / 130)));
   const soft = refine(big, px, w, h), out = new Uint8Array(w * h);
   for (let i = 0; i < out.length; i++) {
     if (deep[i] > 0.985) { out[i] = 255; continue; } // глубоко внутри вещи узор край не портит
@@ -157,8 +173,75 @@ async function cut({ w, h, rgba }) {
     t = t < 0 ? 0 : t > 1 ? 1 : t;
     out[i] = Math.round(t * t * (3 - 2 * t) * 255);
   }
-  dropSpecks(out, w, h);
   return out;
+}
+
+async function cut({ w, h, rgba }) {
+  const px = new Uint8ClampedArray(rgba), s = await model("u2netp");
+  const res = await s.run({ [s.inputNames[0]]: new ort.Tensor("float32", toInput(px, w, h), [1, 3, SIDE, SIDE]) });
+  const raw = res[s.outputNames[0]].data;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < SIDE * SIDE; i++) { if (raw[i] < lo) lo = raw[i]; if (raw[i] > hi) hi = raw[i]; }
+  const small = new Float32Array(SIDE * SIDE);
+  for (let i = 0; i < small.length; i++) small[i] = (raw[i] - lo) / (hi - lo || 1);
+  const out = sharpen(upscale(settle(small), w, h), px, w, h);
+  dropSpecks(out, w, h);
+  return { mask: out };
+}
+
+/* ---------- Вещь под касанием (MobileSAM) ---------- */
+const EYE = 1024, GRID = 256; // вход модели и сетка маски
+let eye = null; // рассмотренное фото: пока касаются его, тяжёлая часть считается один раз
+async function look({ key, w, h, rgba }) {
+  eye = null;
+  await unload("u2netp");
+  const [enc] = await Promise.all(EYES.map(model));
+  const px = new Uint8ClampedArray(rgba), k = EYE / Math.max(w, h), W = Math.round(w * k), H = Math.round(h * k), f = new Float32Array(W * H * 3);
+  for (let y = 0; y < H; y++) {
+    const fy = Math.min(h - 1, Math.max(0, (y + 0.5) / k - 0.5)), y0 = fy | 0, y1 = Math.min(h - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const fx = Math.min(w - 1, Math.max(0, (x + 0.5) / k - 0.5)), x0 = fx | 0, x1 = Math.min(w - 1, x0 + 1), tx = fx - x0;
+      const a = (y0 * w + x0) * 4, b = (y0 * w + x1) * 4, c = (y1 * w + x0) * 4, d = (y1 * w + x1) * 4, o = (y * W + x) * 3;
+      for (let q = 0; q < 3; q++) f[o + q] = (px[a + q] * (1 - tx) + px[b + q] * tx) * (1 - ty) + (px[c + q] * (1 - tx) + px[d + q] * tx) * ty;
+    }
+  }
+  const r = await enc.run({ input_image: new ort.Tensor("float32", f, [H, W, 3]) });
+  eye = { key, px, w, h, k, emb: r.image_embeddings, at: null };
+}
+async function forget() { eye = null; await unload(...EYES); }
+async function tap({ key, x, y, level, from, off }) {
+  if (!eye || eye.key !== key) throw new Error("no-look");
+  const e = eye, { w, h, k } = e, T = (a, d) => new ort.Tensor("float32", Float32Array.from(a), d);
+  if (e.at !== x + "," + y) {
+    const r = await (await model("mobilesam-decoder")).run({
+      image_embeddings: e.emb, point_coords: T([x * k, y * k, 0, 0], [1, 2, 2]), point_labels: T([1, -1], [1, 2]),
+      mask_input: T(new Float32Array(GRID * GRID), [1, 1, GRID, GRID]), has_mask_input: T([0], [1]), orig_im_size: T([64, 64], [2]),
+    });
+    const N = GRID * GRID, all = r.low_res_masks.data, n = all.length / N;
+    // последние три маски: деталь, вещь целиком, вещь вместе с человеком
+    e.opts = [n - 3, n - 2, n - 1].map((i) => { const m = all.slice(i * N, (i + 1) * N); let s = 0; for (const v of m) if (v > 0) s++; return { m, s }; }).sort((a, b) => a.s - b.s);
+    e.at = x + "," + y;
+  }
+  const part = (l) => {
+    if (e.opts[l].out) return e.opts[l].out;
+    const big = upscale(e.opts[l].m, w, h, (w * k * GRID) / EYE, (h * k * GRID) / EYE, GRID);
+    for (let i = 0; i < big.length; i++) big[i] = 1 / (1 + Math.exp(-big[i]));
+    const out = sharpen(big, e.px, w, h);
+    fillHoles(out, w, h, dropSpecks(out, w, h) * 0.004);
+    return (e.opts[l].out = out);
+  };
+  if (!from) return { mask: part(level ?? 1).slice(), level: level ?? 1 };
+  if (!off) { const add = part(level ?? 1); return { mask: from.map((v, i) => Math.max(v, add[i])), level: level ?? 1 }; }
+  if (level == null) { // «джинсы» вместе с блузкой: если уходит почти всё выбранное, берём кусок поменьше
+    const eats = (l) => { const q = part(l); let a = 0, n = 0; for (let i = 0; i < q.length; i++) if (from[i] > 127) { n++; if (q[i] > 127) a++; } return a / (n || 1); };
+    level = eats(1) > 0.75 && eats(0) < 0.75 ? 0 : 1;
+  }
+  // убираем с запасом в точку, иначе по шву остаётся полупрозрачная кайма
+  const wide = box(Float32Array.from(part(level), (v) => v / 255), w, h, 2), mask = from.map((v, i) => v * (1 - Math.min(1, Math.max(0, (wide[i] - 0.2) / 0.15))));
+  dropSpecks(mask, w, h);
+  let left = 0; for (const v of mask) if (v > 127) left++;
+  if (left < w * h * 0.004) mask.fill(0);
+  return { mask, level };
 }
 
 let chain = Promise.resolve();
@@ -166,8 +249,8 @@ self.onmessage = ({ data }) => {
   chain = chain.then(async () => {
     const t = performance.now();
     try {
-      const mask = await cut(data);
-      self.postMessage({ id: data.id, mask: mask.buffer, ms: Math.round(performance.now() - t) }, [mask.buffer]);
+      const r = await ({ look, tap, forget }[data.op] || cut)(data), ms = () => Math.round(performance.now() - t);
+      if (r) self.postMessage({ id: data.id, mask: r.mask.buffer, level: r.level, ms: ms() }, [r.mask.buffer]); else self.postMessage({ id: data.id, ms: ms() });
     } catch (e) {
       self.postMessage({ id: data.id, error: String((e && e.message) || e) });
     }
