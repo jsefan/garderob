@@ -174,6 +174,7 @@ async function addFiles(files) {
       const im = await decode(f), W0 = im.naturalWidth, H0 = im.naturalHeight, long = Math.max(W0, H0) > Math.min(W0, H0) * 1.9; // на скриншоте вещь занимает только часть
       const c = fit(im, W0, H0, long ? 1700 : 1000), w = c.width, h = c.height;
       const it = { id: uid(), cat: null, name: "", at: base + n, st: "new", w, h, rev: 0 };
+      if (long && h > w) { it.st = "raw"; it.shot = 1; } // скриншот: сам он верно не вырежется, вещь покажут касанием
       const d = c.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, w, h).data;
       let clear = 0; for (let i = 3; i < d.length; i += 4) if (d[i] < 200) clear++;
       if (clear > w * h * 0.02) { // уже вырезано, например из приложения «Фото»
@@ -196,7 +197,7 @@ function cutAsk(msg, buf) {
   if (!worker) {
     worker = new Worker(new URL("cut-worker.js" + new URL(import.meta.url).search, import.meta.url), { type: "module" });
     const fail = (m) => { waiting.forEach((q) => q.no(new Error(m))); waiting.clear(); worker?.terminate(); worker = null; };
-    worker.onmessage = ({ data }) => { const q = waiting.get(data.id); waiting.delete(data.id); if (q) data.error ? q.no(new Error(data.error)) : q.ok(data.mask && Object.assign(new Uint8Array(data.mask), { level: data.level })); cutRest(); };
+    worker.onmessage = ({ data }) => { const q = waiting.get(data.id); waiting.delete(data.id); if (q) data.error ? q.no(new Error(data.error)) : q.ok(data.mask && Object.assign(new Uint8Array(data.mask), { level: data.level, skin: data.skin })); cutRest(); };
     worker.onerror = (e) => fail(e.message || "worker");
   }
   const id = uid();
@@ -287,12 +288,15 @@ function renderSort() {
       ${wait ? (S.cutErr
         ? `<div class="note" role="alert"><span>Фон не убрался. В первый раз для этого нужен интернет.</span><button class="link" data-a="retry">Повторить</button></div>`
         : `<div class="note"><span>Убираю фон…</span></div>`) : ""}
-      ${it.st === "raw" ? `<div class="note"><span>Вещь на фото не нашлась. Покажите её касанием.</span></div>` : ""}</div>
-    <button class="btn soft wide" data-a="only">Оставить только одну вещь</button>
+      ${it.st === "raw" ? `<div class="note"><span>${it.shot ? "Это скриншот. Выберите на нём вещь." : "Вещь на фото не нашлась. Покажите её касанием."}</span></div>` : ""}</div>
+    <button class="btn soft wide" data-a="only">Убрать человека и лишнее</button>
     <div class="acts"><button class="link" data-a="cut" ${wait && !S.cutErr ? "disabled hidden" : ""}>Подправить вырез</button><button class="link" data-a="rot">Повернуть</button><button class="link quiet" data-a="del">Удалить</button></div>
     <p class="lbl">Куда повесить?</p>${catButtons()}`);
-  sortCount();
+  sortCount(); pickShot(it);
 }
+// Скриншот сразу открываем на выборе вещи, один раз
+const shown = new Set();
+function pickShot(it) { if (it.shot && it.st === "raw" && !shown.has(it.id)) { shown.add(it.id); openCut(it, "pick"); } }
 $("#dSort").addEventListener("click", async (e) => {
   const b = e.target.closest("button"), it = itemOf(sortId); if (!b || !it) return;
   if (b.dataset.cat) { it.cat = b.dataset.cat; sorted++; sortId = null; saveItem(it).catch(oops("Не удалось сохранить")); renderSort(); render(); }
@@ -670,7 +674,7 @@ async function openCut(it, mode) {
     const o = await decode(await getB(it.id + ":o")), mb = await getB(it.id + ":m"), w = o.naturalWidth, h = o.naturalHeight;
     C.it = it; C.o = o; C.w = w; C.h = h; C.undo = []; C.ptrs.clear(); C.g = null; C.dirty = false; C.full = !mb;
     C.m = cv(w, h); const x = C.m.getContext("2d"); if (mb) x.drawImage(await decode(mb), 0, 0, w, h); else x.fillRect(0, 0, w, h);
-    C.base = copyOf(C.m); C.t = cv(w, h); C.z = 1; C.px = 0; C.py = 0; C.cur = null; C.picked = false; C.last = null; C.spot = null; C.eye = null; C.bad = false; C.turn++;
+    C.base = copyOf(C.m); C.t = cv(w, h); C.z = 1; C.px = 0; C.py = 0; C.cur = null; C.picked = false; C.last = null; C.spot = null; C.eye = null; C.bad = false; C.bare = false; C.skin = 0; C.turn++;
     $("#dCut").showModal(); cutMode(mode || (mb ? "erase" : "pick")); cutSize(); $("#cutAuto").disabled = false;
   } catch (e) { oops("Не удалось открыть фото")(e); }
 }
@@ -684,7 +688,7 @@ function drawCut() {
     t.globalCompositeOperation = "copy"; t.drawImage(C.o, 0, 0); t.globalCompositeOperation = "destination-in"; t.drawImage(C.m, 0, 0);
     x.setTransform(1, 0, 0, 1, 0, 0); x.fillStyle = "#DFE7EE"; x.fillRect(0, 0, cutC.width, cutC.height);
     x.setTransform(v.k, 0, 0, v.k, v.x, v.y); x.globalAlpha = C.mode === "pick" && !C.picked ? 1 : 0.22; x.drawImage(C.o, 0, 0); x.globalAlpha = 1; if (C.mode !== "pick" || C.picked) x.drawImage(C.t, 0, 0);
-    if (C.spot) { x.setTransform(1, 0, 0, 1, 0, 0); for (const [r, c, l] of [[17, "#fff", 6], [17, "#A5123E", 3]]) { x.beginPath(); x.arc(v.x + C.spot.x * v.k, v.y + C.spot.y * v.k, r * C.d, 0, 7); x.lineWidth = l * C.d; x.strokeStyle = c; x.stroke(); } }
+    if (C.spot?.x != null) { x.setTransform(1, 0, 0, 1, 0, 0); for (const [r, c, l] of [[17, "#fff", 6], [17, "#A5123E", 3]]) { x.beginPath(); x.arc(v.x + C.spot.x * v.k, v.y + C.spot.y * v.k, r * C.d, 0, 7); x.lineWidth = l * C.d; x.strokeStyle = c; x.stroke(); } }
     if (C.cur && C.mode !== "pick") { x.setTransform(1, 0, 0, 1, 0, 0); x.beginPath(); x.arc(C.cur.x * C.d, C.cur.y * C.d, (brush() / 2) * C.d, 0, 7); x.lineWidth = 2 * C.d; x.strokeStyle = "#A5123E"; x.stroke(); }
     $("#cutUndo").disabled = !C.undo.length;
   });
@@ -696,16 +700,18 @@ function cutMode(m) {
   cutSay(); drawCut();
 }
 const copyOf = (m) => { const c = cv(C.w, C.h); c.getContext("2d").drawImage(m, 0, 0); return c; };
-function cutKeep() { C.undo.push({ m: copyOf(C.m), picked: C.picked, last: C.last }); if (C.undo.length > 8) C.undo.shift(); C.dirty = true; }
-function cutBack() { const u = C.undo.pop(); if (!u) return; C.m = u.m; C.picked = u.picked; C.last = u.last; C.turn++; C.spot = null; cutSay(); drawCut(); }
+function cutKeep() { C.undo.push({ m: copyOf(C.m), picked: C.picked, last: C.last, bare: C.bare, skin: C.skin }); if (C.undo.length > 8) C.undo.shift(); C.dirty = true; }
+function cutBack() { const u = C.undo.pop(); if (!u) return; C.m = u.m; C.picked = u.picked; C.last = u.last; C.bare = u.bare; C.skin = u.skin; C.turn++; C.spot = null; cutSay(); drawCut(); }
 function cutSay() {
   const first = !localStorage.getItem("g.eye");
   $("#cutHint").textContent = C.mode !== "pick" ? "Двумя пальцами можно приблизить и подвинуть."
     : C.bad ? "Не получилось. В первый раз нужен интернет: проверьте его и коснитесь вещи снова."
-    : C.spot ? (C.ready ? "Выделяю…" : first ? "Готовлю фото. В первый раз это дольше: скачивается 13 МБ." : "Готовлю фото, несколько секунд…")
+    : C.spot ? (C.ready ? (C.spot.bare ? "Убираю кожу…" : "Выделяю…") : first ? "Готовлю фото. В первый раз это дольше: скачивается 13 МБ." : "Готовлю фото, несколько секунд…")
+    : C.picked && C.skin === 2 ? "Похоже, выбрана кожа. Нажмите «Без кожи», и останется вещь."
+    : C.picked && C.skin === 1 ? "Осталась кожа? Нажмите «Без кожи». Другое лишнее уберёт касание."
     : C.picked ? "Коснитесь недостающего, чтобы добавить, или лишнего, чтобы убрать."
     : "Коснитесь вещи, и останется только она.";
-  $("#cutScale").classList.toggle("off", !C.last); $("#cutLess").disabled = !C.last?.level; $("#cutMore").disabled = C.last?.level === 2;
+  $("#cutScale").classList.toggle("off", !C.picked); $("#cutLess").disabled = !C.last?.level; $("#cutMore").disabled = !C.last || C.last.level === 2; $("#cutBare").disabled = C.bare;
   $("#cutDone").disabled = !!C.spot;
 }
 /* ---------- Выбор касанием ---------- */
@@ -728,14 +734,16 @@ async function askTap(q) {
 const alphaOf = (m) => { const d = m.getContext("2d").getImageData(0, 0, C.w, C.h).data, a = new Uint8Array(C.w * C.h); for (let i = 0; i < a.length; i++) a[i] = d[i * 4 + 3]; return a; };
 const setMask = (a) => { const d = new ImageData(C.w, C.h); for (let i = 0; i < a.length; i++) d.data[i * 4 + 3] = a[i]; C.m.getContext("2d").putImageData(d, 0, 0); };
 // Первое касание оставляет только эту вещь. Дальше: касание вне выбранного добавляет, касание по выбранному убирает.
-// q: точка и что было до неё; level задан, когда просят взять меньше или больше
+// q: точка и что было до неё; level задан, когда просят взять меньше или больше; bare — убрать кожу (без точки: из того, что уже есть).
+// После «Без кожи» кожа убирается и у всего, что добавят дальше
 async function tapCut(q) {
+  if (C.bare) q.bare = true;
   const my = ++C.turn, on = () => my === C.turn && $("#dCut").open; C.spot = q; cutSay(); drawCut();
   try {
     const a = await askTap(q); if (!on()) return; C.spot = null;
     const some = a.some((v) => v > 127);
     if (!some && !q.off) toast("Здесь вещь не нашлась, коснитесь другого места");
-    else { cutKeep(); if (some) setMask(a); else C.m = copyOf(C.base); C.picked = some; C.last = some ? { ...q, level: a.level } : null; } // убрали всё: выбираем заново, вырез пока прежний
+    else { cutKeep(); if (some) setMask(a); else C.m = copyOf(C.base); C.picked = some; C.last = some && q.x != null ? { ...q, level: a.level } : null; C.bare = !!q.bare && some; C.skin = a.skin || 0; } // убрали всё: выбираем заново, вырез пока прежний
   } catch (e) { console.warn(e); if (!on()) return; C.spot = null; C.bad = true; }
   cutSay(); drawCut();
 }
@@ -744,6 +752,7 @@ function tapAt(x, y) {
   const from = C.picked ? alphaOf(C.m) : null; tapCut({ x, y, from, off: !!from && from[y * C.w + x] > 127 });
 }
 const resize = (d) => { const l = C.last; if (l && !C.spot) tapCut({ ...l, level: clamp(l.level + d, 0, 2) }); };
+$("#cutBare").onclick = () => { if (!C.spot && C.picked) tapCut(C.last && !C.last.off ? { ...C.last, bare: true } : { from: alphaOf(C.m), bare: true }); };
 $("#cutLess").onclick = () => resize(-1); $("#cutMore").onclick = () => resize(1);
 function stroke(a, b) {
   const v = cutView(), x = C.m.getContext("2d"), f = (q) => [(q.x * C.d - v.x) / v.k, (q.y * C.d - v.y) / v.k];
@@ -797,12 +806,12 @@ cutC.addEventListener("wheel", (e) => { e.preventDefault(); zoomTo(C.z * Math.ex
 addEventListener("resize", () => { if ($("#dCut").open) cutSize(); });
 $("#cutUndo").innerHTML = I.undo; $("#cutUndo").onclick = cutBack;
 $("#cutMode").addEventListener("click", (e) => { const m = e.target.closest("button")?.dataset.m; if (m) cutMode(m); });
-$("#cutAll").onclick = () => { cutKeep(); C.m.getContext("2d").fillRect(0, 0, C.w, C.h); C.picked = false; C.last = null; C.turn++; C.spot = null; cutSay(); drawCut(); };
+$("#cutAll").onclick = () => { cutKeep(); C.m.getContext("2d").fillRect(0, 0, C.w, C.h); C.picked = false; C.last = null; C.bare = false; C.skin = 0; C.turn++; C.spot = null; cutSay(); drawCut(); };
 $("#cutAuto").onclick = async (e) => {
   const b = e.currentTarget, it = C.it; b.disabled = true; b.textContent = "Вырезаю…";
   try {
     const r = await autoMask(it);
-    if (C.it === it && $("#dCut").open) { cutKeep(); const d = new ImageData(r.w, r.h); r.m.forEach((a, i) => (d.data[i * 4 + 3] = a)); C.m.getContext("2d").putImageData(d, 0, 0); C.picked = true; C.last = null; C.turn++; C.spot = null; cutSay(); drawCut(); }
+    if (C.it === it && $("#dCut").open) { cutKeep(); const d = new ImageData(r.w, r.h); r.m.forEach((a, i) => (d.data[i * 4 + 3] = a)); C.m.getContext("2d").putImageData(d, 0, 0); C.picked = true; C.last = null; C.bare = false; C.skin = 0; C.turn++; C.spot = null; cutSay(); drawCut(); }
   } catch (err) { oops("Не получилось: проверьте интернет")(err); }
   b.disabled = false; b.textContent = "Вырезать заново";
 };

@@ -170,7 +170,7 @@ dialog::backdrop{background:rgba(28,34,48,.45)}
 .seg [aria-pressed=true]{background:var(--card);color:var(--cherry);font-weight:600}
 .size,.scale{grid-column:1/-1;min-height:44px;display:flex;align-items:center;gap:14px}
 .scale{display:none;gap:8px}
-.scale .btn{flex:1}
+.scale .btn{flex:1;padding:0 8px}
 .scale.off{visibility:hidden}
 [data-mode=pick] .size{display:none}
 [data-mode=pick] .scale{display:flex}

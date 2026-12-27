@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
 <link rel="preload" href="fonts/tenor-cyr.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=2">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 <main>
@@ -69,7 +69,7 @@
     </div>
     <button class="round flat" id="cutUndo" aria-label="Отменить"></button>
     <label class="size"><span>Кисть</span><input id="cutSize" type="range" min="8" max="90" value="34"></label>
-    <div class="scale" id="cutScale"><button class="btn soft" id="cutLess">Взять меньше</button><button class="btn soft" id="cutMore">Взять больше</button></div>
+    <div class="scale" id="cutScale"><button class="btn soft" id="cutLess" aria-label="Взять меньше">Меньше</button><button class="btn soft" id="cutMore" aria-label="Взять больше">Больше</button><button class="btn soft" id="cutBare">Без кожи</button></div>
     <div class="row">
       <button class="link" id="cutAuto">Вырезать заново</button>
       <button class="link" id="cutAll">Вернуть всё фото</button>
@@ -81,6 +81,6 @@
 <input id="pick" type="file" accept="image/*" multiple hidden>
 <input id="pickBackup" type="file" hidden>
 <div id="toast" class="toast" role="status" popover="manual"></div>
-<script type="module" src="app.js?v=2"></script>
+<script type="module" src="app.js?v=3"></script>
 </body>
 </html>
