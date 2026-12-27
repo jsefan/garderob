@@ -123,7 +123,11 @@ function maskBlob(m, w, h) {
 // Полупрозрачный край хранит цвет фона: подменяем его цветом соседних точек самой вещи
 function defringe(px, w, h) {
   let edge = []; const solid = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) { const a = px[i * 4 + 3]; if (a > 246) solid[i] = 1; else if (a) edge.push(i); }
+  const firm = (i) => px[i * 4 + 3] > 246;
+  for (let i = 0; i < w * h; i++) { // крайняя плотная точка тоже бывает подкрашена фоном, поэтому образец берём на шаг глубже
+    if (!px[i * 4 + 3]) continue; const x = i % w;
+    if (firm(i) && (!x || firm(i - 1)) && (x === w - 1 || firm(i + 1)) && (i < w || firm(i - w)) && (i >= w * (h - 1) || firm(i + w))) solid[i] = 1; else edge.push(i);
+  }
   for (let pass = 0; pass < 5 && edge.length; pass++) {
     const rest = [], done = [];
     for (const i of edge) {

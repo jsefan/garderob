@@ -114,24 +114,6 @@ function settle(m) {
   return sure.map((v, i) => { const k = Math.min(1, Math.max(0, (m[i] - 0.02) / 0.06)); return Math.max(v, closed[i] * k); });
 }
 
-// Guided filter: подтягивает грубый край маски к настоящему краю на фото
-function refine(mask, px, w, h) {
-  const N = w * h, r = Math.max(3, Math.round(Math.max(w, h) / 160)), eps = 4e-4;
-  const g = new Float32Array(N), gg = new Float32Array(N), gp = new Float32Array(N);
-  for (let i = 0, j = 0; i < N; i++, j += 4) {
-    const v = (px[j] * 0.299 + px[j + 1] * 0.587 + px[j + 2] * 0.114) / 255;
-    g[i] = v; gg[i] = v * v; gp[i] = v * mask[i];
-  }
-  const mg = box(g, w, h, r), mp = box(mask, w, h, r), a = box(gg, w, h, r), b = box(gp, w, h, r);
-  for (let i = 0; i < N; i++) {
-    const k = (b[i] - mg[i] * mp[i]) / (a[i] - mg[i] * mg[i] + eps);
-    a[i] = k; b[i] = mp[i] - k * mg[i];
-  }
-  const ma = box(a, w, h, r), mb = box(b, w, h, r);
-  for (let i = 0; i < N; i++) mask[i] = ma[i] * g[i] + mb[i];
-  return mask;
-}
-
 // Связные области точек, для которых inside(i) истинно: номер области каждой точки и размеры
 function regions(w, h, inside) {
   const label = new Int32Array(w * h), stack = new Int32Array(w * h), area = [0], edge = [false];
@@ -166,18 +148,127 @@ function fillHoles(m, w, h, max) {
   for (let i = 0; i < w * h; i++) if (label[i] && !edge[label[i]] && area[label[i]] < max) m[i] = 255;
 }
 const tidy = (m, w, h, min) => { fillHoles(m, w, h, dropSpecks(m, w, h, min, 150) * 0.004); return m; };
-// Из грубой маски 0..1 делает точную: край ложится на настоящий край вещи
-function sharpen(big, px, w, h) {
-  const deep = box(big, w, h, Math.max(3, Math.round(Math.max(w, h) / 130)));
-  const soft = refine(big, px, w, h), out = new Uint8Array(w * h);
-  for (let i = 0; i < out.length; i++) {
-    if (deep[i] > 0.985) { out[i] = 255; continue; } // глубоко внутри вещи узор край не портит
-    if (deep[i] < 0.015) continue;
-    let t = (soft[i] - 0.3) / 0.45; // чуть «поджимаем» край, чтобы не оставалось каймы фона
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    out[i] = Math.round(t * t * (3 - 2 * t) * 255);
+/* ---------- Точный край ----------
+   Модель знает только примерно, где вещь: её сетка в несколько раз крупнее точек фото. Поэтому она размечает
+   «точно вещь», «точно фон» и полосу сомнений между ними, а в полосе решает цвет самого фото:
+   1) точку сравниваем с цветами вещи и фона поблизости; если цвета похожи, слово остаётся за моделью;
+   2) соседи одного цвета решают вместе, граница встаёт там, где цвет меняется;
+   3) линию сглаживаем и сдвигаем чуть внутрь. Полупрозрачной бывает только сама кромка, вещь — никогда. */
+const BLOCK = 4, WAYS = Array.from({ length: 16 }, (_, i) => [Math.cos((i * Math.PI) / 8), Math.sin((i * Math.PI) / 8)]);
+// p — уверенность модели 0..1, cell — насколько она может ошибаться краем, в точках фото
+function matte(p, px, w, h, cell) {
+  const c = crop(w, h, Math.ceil(cell * 14) + 8, (i) => p[i] > 0.02); // пустые места вокруг вещи не считаем: на скриншоте их больше половины
+  return c ? c.put(solve(c.take(p), c.take(px, 4), c.w, c.h, cell), new Uint8Array(w * h)) : new Uint8Array(w * h);
+}
+// Прямоугольник вокруг точек, где inside(i), с запасом: вырезать из него массив и вернуть на место
+function crop(w, h, gap, inside) {
+  let x0 = w, x1 = -1, y0 = h, y1 = -1;
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) if (inside(i)) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; y1 = y; }
+  if (x1 < 0) return null;
+  const snap = (v) => Math.floor(Math.max(0, v - gap) / BLOCK) * BLOCK; x0 = snap(x0); y0 = snap(y0); const W = Math.min(w, x1 + gap + 1) - x0, H = Math.min(h, y1 + gap + 1) - y0;
+  return {
+    w: W, h: H,
+    take(a, n = 1) { const out = new a.constructor(W * H * n); for (let y = 0; y < H; y++) out.set(a.subarray(((y0 + y) * w + x0) * n, ((y0 + y) * w + x0 + W) * n), y * W * n); return out; },
+    put(a, out) { for (let y = 0; y < H; y++) out.set(a.subarray(y * W, (y + 1) * W), (y0 + y) * w + x0); return out; },
+  };
+}
+function solve(p, px, w, h, cell) {
+  const N = w * h, near = box(p, w, h, Math.max(2, Math.round(cell))), kind = new Uint8Array(N), band = [];
+  for (let i = 0; i < N; i++) { if (near[i] > 0.97) kind[i] = 1; else if (near[i] > 0.03) { kind[i] = 2; band.push(i); } }
+  const n = band.length, said = Float32Array.from(band, (i) => p[i]), want = new Float32Array(n), pull = new Float32Array(n), reach = cell * 14;
+  // цвета вокруг: ищем лучами из середины блока 4×4, в самих точках блока только сравниваем
+  const lists = new Map(), at = (X, Y, d) => { let r = 0, g = 0, b = 0, k = 0; for (let y = Math.max(0, Y - 1); y <= Math.min(h - 1, Y + 1); y++) for (let x = Math.max(0, X - 1); x <= Math.min(w - 1, X + 1); x++) { const j = (y * w + x) * 4; r += px[j]; g += px[j + 1]; b += px[j + 2]; k++; } return [r / k, g / k, b / k, d]; };
+  const around = (bx, by) => {
+    const cx = bx * BLOCK + 2, cy = by * BLOCK + 2, item = [], back = [], spare = [];
+    for (const [dx, dy] of WAYS) {
+      let a = 0, b = 0, c = 0;
+      for (let d = 1, go = 2; d < reach && (a < 5 || b < 3); d += go) {
+        const X = Math.round(cx + dx * d), Y = Math.round(cy + dy * d); if (X < 0 || Y < 0 || X >= w || Y >= h) break;
+        const i = Y * w + X; go = d > 24 ? 4 : 2;
+        if (kind[i] === 1) { if (a < 5) { item.push(at(X, Y, d)); a++; go = 6; } }
+        else if (!kind[i]) { if (b < 3) { back.push(at(X, Y, d)); b++; go = 6; } }
+        else if (p[i] > 0.93 && !c) { spare.push(at(X, Y, d)); c = 1; } // тонкий ремешок: серединки у него нет
+      }
+    }
+    return { item: item.length < 6 ? item.concat(spare) : item, back };
+  };
+  for (let q = 0; q < n; q++) {
+    const i = band[q], x = i % w, y = (i / w) | 0, key = ((y / BLOCK) | 0) * 65536 + ((x / BLOCK) | 0); let l = lists.get(key); if (!l) lists.set(key, (l = around((x / BLOCK) | 0, (y / BLOCK) | 0)));
+    const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2]; let f = null, k = null, df = 1e9, dk = 1e9;
+    for (const c of l.item) { const d = (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2 + c[3] * 2; if (d < df) { df = d; f = c; } }
+    for (const c of l.back) { const d = (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2 + c[3] * 2; if (d < dk) { dk = d; k = c; } }
+    let tone = p[i], sure = 0;
+    if (f && k) {
+      const u = f[0] - k[0], v = f[1] - k[1], z = f[2] - k[2], span = u * u + v * v + z * z;
+      df = Math.sqrt(df); dk = Math.sqrt(dk);
+      tone = Math.min(1, Math.max(0, ((r - k[0]) * u + (g - k[1]) * v + (b - k[2]) * z) / (span + 1))); // доля вещи в цвете точки
+      const side = dk / (df + dk + 1e-3); tone = (tone + side) / 2;
+      sure = Math.min(1, Math.max(0, (Math.sqrt(span) - 12) / 50)) * Math.min(1, Math.abs(dk - df) / 30);
+    }
+    const own = 0.06 + 1.2 * Math.abs(2 * p[i] - 1) ** 4;
+    pull[q] = sure + own; want[q] = (tone * sure + p[i] * own) / pull[q];
   }
+  // сговор соседей: чем ближе цвета двух точек, тем сильнее они тянут друг друга
+  const x = p; for (let i = 0; i < N; i++) if (kind[i] !== 2) x[i] = kind[i];
+  const link = new Float32Array(n * 4), side = [-1, 1, -w, w];
+  for (let q = 0; q < n; q++) { const i = band[q], X = i % w; for (let k = 0; k < 4; k++) { const j = i + side[k]; if (j < 0 || j >= N || (k === 0 && !X) || (k === 1 && X === w - 1)) continue; const d = (px[i * 4] - px[j * 4]) ** 2 + (px[i * 4 + 1] - px[j * 4 + 1]) ** 2 + (px[i * 4 + 2] - px[j * 4 + 2]) ** 2; link[q * 4 + k] = 2.5 * Math.exp(-d / 250) + 0.02; } }
+  for (let q = 0; q < n; q++) x[band[q]] = want[q];
+  for (let turn = 0; turn < 24; turn++) for (let s = 0; s < n; s++) {
+    const q = turn & 1 ? n - 1 - s : s, i = band[q]; let a = want[q] * pull[q], b = pull[q];
+    for (let k = 0; k < 4; k++) { const c = link[q * 4 + k]; if (c) { a += c * x[i + side[k]]; b += c; } }
+    x[i] += 1.6 * (a / b - x[i]); if (x[i] < 0) x[i] = 0; else if (x[i] > 1) x[i] = 1;
+  }
+  // цвет поправляет модель только в мелочах: ремешок, кончик каблука. Про большой кусок, например вторую туфлю, решает она
+  let whole = 0; for (let i = 0; i < N; i++) if (x[i] > 0.5) whole++;
+  for (const yes of [1, 0]) {
+    const odd = new Uint8Array(N); for (let q = 0; q < n; q++) if (yes ? x[band[q]] > 0.5 && said[q] < 0.5 : x[band[q]] <= 0.5 && said[q] >= 0.5) odd[band[q]] = 1;
+    const { label, area } = regions(w, h, (i) => odd[i]); for (let i = 0; i < N; i++) if (odd[i] && area[label[i]] > whole * 0.05) x[i] = 1 - yes;
+  }
+  // кусок в стороне, про который модель скорее думает, что это фон: другая туфля, тень того же цвета
+  const { label, area } = regions(w, h, (i) => x[i] > 0.4), sum = new Float64Array(area.length);
+  for (let i = 0; i < N; i++) if (kind[i] === 1) sum[label[i]] += 1e9;
+  for (let q = 0; q < n; q++) sum[label[band[q]]] += said[q];
+  for (let i = 0; i < N; i++) if (label[i] && sum[label[i]] < area[label[i]] * 0.5) x[i] = 0;
+  const sure = new Float32Array(N); for (let q = 0; q < n; q++) sure[band[q]] = said[q];
+  comb(x, w, h, Math.round(cell * 0.4), (cell * 2.6) ** 2, (i) => (kind[i] === 1 ? 1 : sure[i]));
+  return edge(x, w, h);
+}
+// Убирает тонкие короткие заусенцы: волоски, полоску пола, тени между пальцами. Длинные ремешки остаются, а короткая
+// перемычка между двумя частями вещи — только если модель считает её вещью (said — уверенность модели)
+function comb(x, w, h, r, most, said, where) {
+  if (r < 1) return;
+  const N = x.length, on = new Float32Array(N); for (let i = 0; i < N; i++) on[i] = x[i] > 0.5 ? 1 : 0;
+  const core = box(on, w, h, r); for (let i = 0; i < N; i++) core[i] = core[i] > 0.999 ? 1 : 0;
+  const thick = box(core, w, h, r), slim = new Uint8Array(N); let any = 0; for (let i = 0; i < N; i++) if (on[i] && thick[i] < 1e-4) { slim[i] = 1; any = 1; }
+  if (!any) return;
+  const { label, area } = regions(w, h, (i) => slim[i]), n = area.length, sum = new Float64Array(n), rim = Array.from({ length: n }, () => null);
+  for (let i = 0; i < x.length; i++) {
+    const l = label[i]; if (!l || area[l] >= most) continue; sum[l] += said(i);
+    for (const j of [i - 1, i + 1, i - w, i + w]) if (thick[j] >= 1e-4 && x[j] > 0.5) { const X = i % w, Y = (i / w) | 0, b = (rim[l] ||= [X, X, Y, Y]); if (X < b[0]) b[0] = X; if (X > b[1]) b[1] = X; if (Y < b[2]) b[2] = Y; if (Y > b[3]) b[3] = Y; }
+  }
+  const drop = area.map((a, l) => { if (!l || a >= most) return false; const b = rim[l], wide = b ? Math.hypot(b[1] - b[0], b[3] - b[2]) : 0; return wide < (2 * r + 1) * 2 || sum[l] < a * 0.5; });
+  for (let i = 0; i < x.length; i++) if (drop[label[i]] && (!where || where[i] > 0)) x[i] = 0;
+}
+// Из плавной доли 0..1 делает маску с чистой кромкой в пару точек
+function edge(x, w, h) {
+  for (let i = 0; i < x.length; i++) { const t = (x[i] - 0.42) / 0.16; x[i] = t < 0 ? 0 : t > 1 ? 1 : t; }
+  const v = box(box(x, w, h, 1), w, h, 1), out = new Uint8Array(w * h);
+  for (let i = 0; i < out.length; i++) { let t = (v[i] - 0.46) / 0.44; t = t < 0 ? 0 : t > 1 ? 1 : t; out[i] = Math.round(t * t * (3 - 2 * t) * 255); }
   return out;
+}
+
+// Фото из магазина на ровном фоне: просветы между каблуками или под ремешком такого же цвета, как фон. Модель в них
+// сомневается, а в настоящей белой вещи уверена, по этому и отличаем (raw — её ответ до закрытия щелей)
+function gaps(p, raw, px, w, h) {
+  const seen = [[], [], []]; let n = 0, same = 0;
+  for (let i = 0; i < p.length; i += 7) if (p[i] < 0.02) for (let c = 0; c < 3; c++) seen[c].push(px[i * 4 + c]);
+  if (seen[0].length < 500) return;
+  const tone = seen.map((v) => v.slice().sort((a, b) => a - b)[v.length >> 1]), like = (r, g, b) => Math.hypot(r - tone[0], g - tone[1], b - tone[2]);
+  for (let i = 0; i < seen[0].length; i++) { n++; if (like(seen[0][i], seen[1][i], seen[2][i]) < 12) same++; }
+  if (same < n * 0.85) return; // фон неровный, цвету верить нельзя
+  const { label, area } = regions(w, h, (i) => p[i] > 0.02 && like(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]) < 10), sum = new Float64Array(area.length), full = upscale(raw, w, h);
+  for (let i = 0; i < p.length; i++) sum[label[i]] += full[i];
+  for (let i = 0; i < p.length; i++) { const l = label[i]; if (l && area[l] > w * h * 1e-4 && sum[l] < area[l] * 0.75) p[i] = 0; }
 }
 
 async function cut({ w, h, rgba }) {
@@ -188,7 +279,8 @@ async function cut({ w, h, rgba }) {
   for (let i = 0; i < SIDE * SIDE; i++) { if (raw[i] < lo) lo = raw[i]; if (raw[i] > hi) hi = raw[i]; }
   const small = new Float32Array(SIDE * SIDE);
   for (let i = 0; i < small.length; i++) small[i] = (raw[i] - lo) / (hi - lo || 1);
-  const out = sharpen(upscale(settle(small), w, h), px, w, h);
+  const big = upscale(settle(small), w, h); gaps(big, small, px, w, h);
+  const out = matte(big, px, w, h, (Math.max(w, h) / SIDE) * 2);
   dropSpecks(out, w, h);
   return { mask: out };
 }
@@ -221,12 +313,12 @@ async function ask(e, x, y) {
     mask_input: T(new Float32Array(N), [1, 1, GRID, GRID]), has_mask_input: T([0], [1]), orig_im_size: T([64, 64], [2]),
   });
   const all = r.low_res_masks.data, n = all.length / N;
-  return [n - 3, n - 2, n - 1].map((i) => { const m = all.slice(i * N, (i + 1) * N); let s = 0; for (const v of m) if (v > 0) s++; return { m, s }; }).sort((a, b) => a.s - b.s);
+  return [n - 3, n - 2, n - 1].map((i) => { const m = all.slice(i * N, (i + 1) * N); let s = 0, a = 0, b = 0; for (const v of m) { if (v > 0) s++; if (v > 1) a++; if (v > -1) b++; } return { m, s, firm: a / (b || 1) }; }).sort((a, b) => a.s - b.s);
 }
 function full(e, logits) {
   const { w, h, k } = e, big = upscale(logits, w, h, (w * k * GRID) / EYE, (h * k * GRID) / EYE, GRID);
-  for (let i = 0; i < big.length; i++) big[i] = 1 / (1 + Math.exp(-big[i]));
-  return sharpen(big, e.px, w, h);
+  for (let i = 0; i < big.length; i++) big[i] = 1 / (1 + Math.exp(-1.4 * big[i]));
+  return matte(big, e.px, w, h, EYE / GRID / k);
 }
 // Убираем с запасом в точку, иначе по шву остаётся полупрозрачная кайма
 function minus(from, part, w, h) {
@@ -255,11 +347,11 @@ const SAME = 9; // ближе этого цвета считаем одним и
 // Маска кожи внутри выделенного (sel — клетки сетки, логиты) или null. at — клетка самой вещи, -1 если неизвестна
 async function skinIn(e, sel, at) {
   const { col, skin } = tones(e), N = GRID * GRID, seen = new Uint8Array(N), depth = new Uint8Array(N), c = EYE / GRID / e.k, found = [];
-  for (let tries = 0; tries < 8; tries++) {
+  for (let tries = 0; tries < 10; tries++) {
     // самое «глубокое» место ещё не проверенной кожи: про него и спрашиваем модель
     let best = 0, p = -1;
     for (let i = 0; i < N; i++) { const y = (i / GRID) | 0, x = i % GRID; depth[i] = sel[i] > 0 && skin[i] && !seen[i] ? 1 + Math.min(x ? depth[i - 1] : 0, y ? depth[i - GRID] : 0, x && y ? depth[i - GRID - 1] : 0, 60) : 0; if (depth[i] > best) { best = depth[i]; p = i; } }
-    if (best < 4) break;
+    if (best < 3) break;
     const half = (best - 1) / 2, gx = (p % GRID) - half + 0.5, gy = ((p / GRID) | 0) - half + 0.5, opts = await ask(e, gx * c, gy * c);
     let hit = null, top = 0;
     for (const o of opts) {
@@ -286,18 +378,23 @@ async function strip(e, mask, at, whole) {
   const { w, h, px } = e, { col, skin } = tones(e); let g = toGrid(e, mask), u = await skinIn(e, g, at);
   if (!u && whole && skinShare(e, g) > 0.75) {
     // коснулись самой кожи: берём человека целиком и убираем её. Но если рядом есть кожа другого тона, то выбрана бежевая вещь
-    const all = toGrid(e, whole), own = mean(col, (i) => g[i] > 0), n = g.reduce((s, v) => s + (v > 0), 0); let other = 0;
+    const man = whole(), all = toGrid(e, man), own = mean(col, (i) => g[i] > 0), n = g.reduce((s, v) => s + (v > 0), 0); let other = 0;
     for (let i = 0; i < g.length; i++) if (all[i] > 0 && !(g[i] > 0) && skin[i] && apart([col[i * 3], col[i * 3 + 1], col[i * 3 + 2]], own) > SAME) other++;
-    if (other < n * 0.1) { const v = await skinIn(e, all, -1); if (v) { mask = whole; g = all; u = v; } }
+    if (other < n * 0.1) { const v = await skinIn(e, all, -1); if (v) { mask = man; g = all; u = v; } }
   }
   if (!u) return mask;
-  const part = full(e, u), out = minus(mask, part, w, h);
-  // узкие остатки того же тона вплотную к убранному: край стопы, пальцы между ремешками
-  const tone = mean(col, (i) => u[i] > 0), own = mean(col, (i) => g[i] > 0 && !(u[i] > 0)) || [0, 128, 128], near = box(Float32Array.from(part, (v) => v / 255), w, h, Math.round(Math.max(w, h) / 90));
-  for (let i = 0; i < out.length; i++) if (out[i] && near[i] > 0.02) {
-    const r = px[i * 4], G = px[i * 4 + 1], b = px[i * 4 + 2], Y = 0.299 * r + 0.587 * G + 0.114 * b, q = [Y, 128 + (b - Y) * 0.564, 128 + (r - Y) * 0.713];
-    if (q[2] - q[1] > 12 && apart(q, tone) < apart(q, own)) out[i] = 0;
+  const part = full(e, u), cell = EYE / GRID / e.k, off = Float32Array.from(part, (v) => v / 255), seam = box(off, w, h, Math.round(cell * 3)), q = off.map((v, i) => (mask[i] / 255) * (1 - v));
+  // остатки того же тона вплотную к убранному: край стопы, пальцы между ремешками
+  const tone = mean(col, (i) => u[i] > 0), own = mean(col, (i) => g[i] > 0 && !(u[i] > 0)) || [0, 128, 128];
+  for (let i = 0; i < q.length; i++) if (q[i] && seam[i] > 0.01) {
+    const r = px[i * 4], G = px[i * 4 + 1], b = px[i * 4 + 2], Y = 0.299 * r + 0.587 * G + 0.114 * b, c = [Y, 128 + (b - Y) * 0.564, 128 + (r - Y) * 0.713];
+    if (c[2] - c[1] > 12 && apart(c, tone) < apart(c, own)) q[i] = 0;
   }
+  // край по шву ищем заново, теперь кожа — это фон; остальной край и стёртое пальцем не трогаем
+  const fresh = matte(q, px, w, h, cell * 0.6), x = Float32Array.from(mask, (v, i) => (seam[i] > 0.001 ? Math.min(v, fresh[i]) : v) / 255);
+  const c = crop(w, h, 16, (i) => x[i] > 0), out = mask.slice(); if (!c) return out.fill(0);
+  const y = c.take(x), sure = c.take(q); comb(y, c.w, c.h, Math.round(cell * 0.9), (cell * 3) ** 2, (i) => sure[i], c.take(seam));
+  const smooth = c.put(edge(y, c.w, c.h), new Uint8Array(w * h)); for (let i = 0; i < out.length; i++) if (seam[i] > 0.001) out[i] = Math.min(out[i], smooth[i]);
   return tidy(out, w, h, 0.015);
 }
 async function tap({ key, x, y, level, from, off, bare }) {
@@ -307,8 +404,10 @@ async function tap({ key, x, y, level, from, off, bare }) {
   if (e.at !== x + "," + y) { e.opts = await ask(e, x, y); e.at = x + "," + y; }
   const part = (l) => (e.opts[l].out ||= tidy(full(e, e.opts[l].m), w, h, 0.06));
   if (!off) {
-    level ??= 1; const add = part(level); let mask = from ? from.map((v, i) => Math.max(v, add[i])) : add.slice();
-    if (bare) mask = await strip(e, mask, cell(y) * GRID + cell(x), from ? null : part(2).slice());
+    // обычно вещь целиком — средний вариант. Но если модель в нём плавает («полторы туфли»), берём соседний, в котором она уверена
+    if (level == null) { const f = e.opts.map((o) => o.firm); level = f[1] > 0.6 || Math.max(f[0], f[2]) < 0.9 ? 1 : f[2] >= f[0] ? 2 : 0; }
+    const add = part(level); let mask = from ? from.map((v, i) => Math.max(v, add[i])) : add.slice();
+    if (bare) mask = await strip(e, mask, cell(y) * GRID + cell(x), from ? null : () => part(2).slice());
     const share = skinShare(e, toGrid(e, mask));
     return { mask, level, skin: bare ? 0 : share > 0.75 ? 2 : share > 0.05 ? 1 : 0 };
   }
